@@ -1097,7 +1097,7 @@ fn stage<T>(f: impl FnOnce(&mut Stage) -> T) -> T {
 }
 
 pub fn forget_glyphs() {
-    stage(|s| s.layers.forget_glyphs());
+    stage(|s| s.layers.forget_glyphs(&mut s.lingering));
 }
 
 pub fn image(draw: media::Draw) {

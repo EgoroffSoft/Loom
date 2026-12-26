@@ -1771,11 +1771,12 @@ impl Block {
             return;
         }
         if count < SHORT_LINE {
+            let standalone = count == 1 && matches!(part, Part::Whole);
             return window.paint_layer(|window| {
                 for s in segments {
                     for run in s.layout.iter().flat_map(|layout| part.runs(layout)) {
                         for glyph in part.glyphs(run) {
-                            s.paint_glyph(run.font_id, glyph, x, baseline, scale, zooms, opacity, ink, window);
+                            s.paint_glyph(run.font_id, glyph, x, baseline, scale, zooms, standalone, opacity, ink, window);
                         }
                     }
                 }
@@ -1879,7 +1880,7 @@ impl Segment {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_glyph(&self, font: FontId, glyph: &ShapedGlyph, x: f32, baseline: f32, scale: f32, zooms: bool, opacity: f32, ink: Option<Hsla>, window: &mut Window) {
+    fn paint_glyph(&self, font: FontId, glyph: &ShapedGlyph, x: f32, baseline: f32, scale: f32, zooms: bool, standalone: bool, opacity: f32, ink: Option<Hsla>, window: &mut Window) {
         let device = window.scale_factor();
         let style = self.style(glyph.index);
         let side = raster_size(style.size * scale, zooms, glyph.is_emoji, device);
@@ -1888,7 +1889,13 @@ impl Segment {
         let result = if !glyph.is_emoji {
             window.paint_glyph(at, font, glyph.id, side, color)
         } else if color.a > 0. {
-            window.with_element_opacity(Some(color.a), |window| window.paint_emoji(at, font, glyph.id, side))
+            window.with_element_opacity(Some(color.a), |window| {
+                if standalone && let Some((bounds, image)) = super::stage::soft::scaled_emoji(emoji_params(font, glyph.id, px(style.size), device), at, side, zooms) {
+                    window.paint_image(bounds, bounds, Default::default(), image, 0, false)
+                } else {
+                    window.paint_emoji(at, font, glyph.id, side)
+                }
+            })
         } else {
             Ok(())
         };
@@ -1923,6 +1930,13 @@ pub fn device_spot([x, y]: [f32; 2], size: Pixels, is_emoji: bool, device: f32) 
     }
     let steps = whole(x * f32::from(SUBPIXEL_VARIANTS_X));
     ([steps.div_euclid(i32::from(SUBPIXEL_VARIANTS_X)), whole(y)], steps.rem_euclid(i32::from(SUBPIXEL_VARIANTS_X)) as u8)
+}
+
+pub(super) fn emoji_params(font_id: FontId, glyph_id: GlyphId, font_size: Pixels, scale_factor: f32) -> gpui::RenderGlyphParams {
+    gpui::RenderGlyphParams {
+        font_id, glyph_id, font_size, scale_factor,
+        subpixel_variant: point(0, 0), is_emoji: true, subpixel_rendering: false, dilation: 0,
+    }
 }
 
 pub fn raster_size(size: f32, zooms: bool, is_emoji: bool, device: f32) -> Pixels {
@@ -2328,10 +2342,7 @@ pub fn loom_text_ink(id: u32, line: u32) -> LoomTextInk {
                     let size = segment.style(glyph.index).size;
                     let origin = point(segment.x + f32::from(glyph.position.x), f32::from(glyph.position.y));
                     let bounds = if glyph.is_emoji {
-                        let params = gpui::RenderGlyphParams {
-                            font_id: run.font_id, glyph_id: glyph.id, font_size: px(size), scale_factor: 1.,
-                            subpixel_variant: point(0, 0), is_emoji: true, subpixel_rendering: false, dilation: 0,
-                        };
+                        let params = emoji_params(run.font_id, glyph.id, px(size), 1.);
                         let Ok(rect) = platform.glyph_raster_bounds(&params) else { continue };
                         rect.map(|v| v.0 as f32)
                     } else {
@@ -4281,6 +4292,37 @@ mod painted_emoji_tests {
     }
 
     #[test]
+    fn a_zoomed_emoji_settles_with_the_same_coverage_and_one_level_of_color_rounding() {
+        let _guard = crate::desktop::media::tests::exclusive();
+        let system = gpui_platform::current_text_system();
+        install_platform(system.clone());
+        let mut cx = TestAppContext::builder().with_text_system(system).with_renderer_factory(gpui_platform::current_headless_renderer).build();
+        let window = cx.open_headless_window(size(px(80.), px(40.)), |_, cx| cx.new(|_| Label {
+            text: c"👋", color: 0xff, opacity: 0.75, zoom: None,
+        })).unwrap();
+        let mut draw = |zoom| {
+            window.update(&mut cx, |label, window, cx| {
+                label.zoom = zoom;
+                window.refresh();
+                cx.notify();
+            }).unwrap();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+            cx.capture_screenshot(window.into()).unwrap().into_bytes()
+        };
+        let exact = draw(None);
+        assert!(draw(Some(0.25)) != exact);
+        assert!(draw(Some(0.875)) != exact);
+        let last = draw(None);
+        assert_eq!(last.len(), exact.len());
+        for (before, after) in exact.chunks_exact(4).zip(last.chunks_exact(4)) {
+            assert_eq!(before[3], after[3]);
+            assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(*b) <= 1));
+        }
+        super::super::stage::reset();
+        reset();
+    }
+
+    #[test]
     fn the_emoji_of_a_zooming_text_change_every_half_pixel() {
         let zoomed = |scale| shot(Label { text: c"👋", color: 0xff, opacity: 1., zoom: Some(scale) });
         let picture = zoomed(1.);
@@ -4456,7 +4498,7 @@ mod painted_emoji_tests {
                                     s.paint_bars(&block.lines[0], &s.styles, x, baseline, scale, opacity, ink, window);
                                     for run in &s.layout.as_ref().unwrap().runs {
                                         for glyph in run.glyphs.iter() {
-                                            s.paint_glyph(run.font_id, glyph, x, baseline, scale, zooms, opacity, ink, window);
+                                            s.paint_glyph(run.font_id, glyph, x, baseline, scale, zooms, false, opacity, ink, window);
                                         }
                                     }
                                 }

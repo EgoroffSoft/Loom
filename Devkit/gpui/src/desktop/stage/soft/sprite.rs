@@ -1,16 +1,93 @@
-use super::{Group, Part, boundless, channels, emoji, overlay};
+use super::{Group, Part, boundless, channels, emoji, overlay, raster, stage};
 use crate::desktop::{
     stage::Stage,
     turn::{self, Placement},
 };
-use gpui::{EffectContents, EffectFormat, EffectImage, EffectTexture, RenderGlyphParams, px};
-use std::{collections::HashMap, rc::Rc};
+use gpui::{Bounds, DevicePixels, EffectContents, EffectFormat, EffectImage, EffectTexture, Pixels, Point, RenderGlyphParams, RenderImage, px};
+use std::{collections::{HashMap, hash_map::Entry}, rc::Rc, sync::Arc};
 use tiny_skia::Pixmap;
 
 const SIZES_PER_DOUBLING: f32 = 8.;
 const MAX_FONT_SIDE: f32 = 160.;
 const MAX_BYTES: usize = 4 << 20;
 const IDLE_FRAMES: u32 = 30;
+
+struct Upright {
+    ink: Bounds<DevicePixels>,
+    image: Arc<RenderImage>,
+    idle: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Emoji {
+    images: HashMap<RenderGlyphParams, Upright>,
+    bytes: usize,
+    full: bool,
+}
+
+impl Emoji {
+    pub(super) fn clear(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        retired.extend(self.images.drain().map(|(_, sprite)| sprite.image));
+        self.bytes = 0;
+        self.full = false;
+    }
+
+    pub(super) fn sweep(&mut self, mut retire: impl FnMut(Arc<RenderImage>)) {
+        for (_, sprite) in self.images.extract_if(|_, sprite| {
+            sprite.idle += 1;
+            sprite.idle > IDLE_FRAMES
+        }) {
+            self.bytes -= sprite.ink.size.width.0 as usize * sprite.ink.size.height.0 as usize * 4;
+            self.full = false;
+            retire(sprite.image);
+        }
+    }
+
+    fn get(&mut self, params: RenderGlyphParams, zooms: bool) -> Option<&Upright> {
+        if !zooms && self.images.is_empty() {
+            return None;
+        }
+        let sprite = match self.images.entry(params) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if !zooms || self.full {
+                    return None;
+                }
+                let (ink, pixels) = raster(entry.key())?;
+                let bytes = pixels.len();
+                if ink.is_empty() {
+                    return None;
+                }
+                if bytes > MAX_BYTES - self.bytes {
+                    self.full = true;
+                    return None;
+                }
+                let image = crate::desktop::image_cache::straight(ink.size.width.0 as u32, ink.size.height.0 as u32, pixels)?;
+                self.bytes += bytes;
+                entry.insert(Upright { ink, image, idle: 0 })
+            }
+        };
+        sprite.idle = 0;
+        Some(sprite)
+    }
+}
+
+pub(in crate::desktop) fn scaled_emoji(params: RenderGlyphParams, at: Point<Pixels>, side: Pixels, zooms: bool) -> Option<(Bounds<Pixels>, Arc<RenderImage>)> {
+    let device = params.scale_factor;
+    let pixels = f32::from(params.font_size) * device;
+    if !zooms && side != params.font_size {
+        return None;
+    }
+    if !(pixels > 0. && pixels <= MAX_FONT_SIDE && side > px(0.) && side <= params.font_size) {
+        return None;
+    }
+    stage(|s| {
+        let sprite = s.layers.emoji.get(params, zooms)?;
+        let mut bounds = sprite.ink.map(|v| side * (v.0 as f32 / pixels));
+        bounds.origin += at;
+        Some((bounds, sprite.image.clone()))
+    })
+}
 
 struct Sprite {
     id: u64,
@@ -152,6 +229,51 @@ mod tests {
     fn finish() {
         reset();
         text::reset();
+    }
+
+    #[test]
+    fn a_growing_emoji_reuses_the_final_pixels_and_scales_its_ink_about_the_baseline() {
+        let _guard = exclusive();
+        let id = start();
+        let marks = text::block(id).unwrap().marks(0, 0., 0., 1., 1., None).unwrap();
+        let [text::Mark::Glyph { font_id, glyph_id, size, is_emoji: true, .. }] = marks.as_slice() else { panic!() };
+        let at = gpui::point(px(7.), px(32.));
+        for device in [1., 1.25, 1.5, 2.] {
+            let params = text::emoji_params(*font_id, *glyph_id, *size, device);
+            let draw = |side, zooms| scaled_emoji(params.clone(), at, side, zooms);
+            assert!(draw(*size, false).is_none());
+            assert!(draw(*size * 1.5, true).is_none());
+            let (small, first) = draw(*size * 0.25, true).unwrap();
+            let (large, next) = draw(*size * 0.875, true).unwrap();
+            let (settled, last) = draw(*size, false).unwrap();
+            assert!(Arc::ptr_eq(&first, &next) && Arc::ptr_eq(&first, &last));
+            assert!(small.size.width < large.size.width && large.size.width < settled.size.width);
+            assert_eq!(small.size.map(|v| v * 4.), settled.size);
+            let error = (small.origin - at) * 4. - (settled.origin - at);
+            assert!(f32::from(error.x).abs() < 0.001 && f32::from(error.y).abs() < 0.001);
+            assert!(draw(*size * 0.875, false).is_none());
+        }
+        STAGE.with_borrow_mut(|s| {
+            let cache = &mut s.layers.emoji;
+            assert_eq!(cache.images.len(), 4);
+            assert!((1..=MAX_BYTES).contains(&cache.bytes));
+            let used = cache.bytes;
+            cache.bytes = MAX_BYTES - 1;
+            let extra = text::emoji_params(*font_id, *glyph_id, *size, 1.75);
+            assert!(cache.get(extra.clone(), true).is_none());
+            assert!(cache.full);
+            cache.bytes = used;
+            for _ in 0..IDLE_FRAMES {
+                cache.sweep(|_| panic!());
+            }
+            let mut retired = 0;
+            cache.sweep(|_| retired += 1);
+            assert_eq!((retired, cache.images.len(), cache.bytes), (4, 0, 0));
+            assert!(cache.get(extra, true).is_some());
+        });
+        super::super::super::forget_glyphs();
+        STAGE.with_borrow(|s| assert!(s.layers.emoji.images.is_empty() && !s.lingering.is_empty()));
+        finish();
     }
 
     #[test]

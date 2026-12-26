@@ -6,6 +6,7 @@ mod sprite;
 mod still;
 mod stretch;
 
+pub(in crate::desktop) use sprite::scaled_emoji;
 pub(super) use below::{mix_below, paint_below};
 pub(in crate::desktop) use below::{Look, Place, Texels};
 pub(super) use flat::{cut_corners, flatten};
@@ -202,6 +203,7 @@ pub(super) struct Layers {
     sources: Sources,
     glyphs: Glyphs,
     sprites: sprite::Sprites,
+    emoji: sprite::Emoji,
     panels: panel::Panels,
     open_panels: usize,
     clips: Vec<(Bounds<Pixels>, [f32; 4])>,
@@ -302,8 +304,9 @@ impl Layers {
         }
     }
 
-    pub(super) fn forget_glyphs(&mut self) {
+    pub(super) fn forget_glyphs(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         self.glyphs.clear();
+        self.emoji.clear(retired);
     }
 
     pub(super) fn sweep(&mut self, mut retire: impl FnMut(Arc<RenderImage>)) {
@@ -317,6 +320,7 @@ impl Layers {
         self.sources.sweep();
         self.glyphs.retain(|_, glyph| std::mem::take(&mut glyph.used));
         self.sprites.sweep();
+        self.emoji.sweep(retire);
     }
 }
 
