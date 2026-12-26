@@ -1,0 +1,72 @@
+--- a/Devkit/gpui/src/desktop/text.rs
++++ b/Devkit/gpui/src/desktop/text.rs
+@@ -1891,4 +1891,6 @@
+         } else if color.a > 0. {
+             window.with_element_opacity(Some(color.a), |window| {
++                #[cfg(all(test, feature = "capture"))]
++                if painted_emoji_tests::CONTROL.get() { return window.paint_emoji(at, font, glyph.id, side); }
+                 if standalone && let Some((bounds, image)) = super::stage::soft::scaled_emoji(emoji_params(font, glyph.id, px(style.size), device), at, side, zooms) {
+                     window.paint_image(bounds, bounds, Default::default(), image, 0, false)
+@@ -4244,4 +4246,62 @@
+ #[cfg(all(test, feature = "capture"))]
+ mod painted_emoji_tests {
++    thread_local! {pub(super) static CONTROL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
++
++    #[test]
++    fn panel_probe() {
++        let _guard = crate::desktop::media::tests::exclusive();
++        struct Panel { ids: Rc<Vec<u32>>, scale: f32 }
++        impl Render for Panel {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                let ids = self.ids.clone();
++                let scale = self.scale;
++                let paint = move |_, _, window: &mut Window, cx: &mut App| {
++                    if scale <= 0. {return;}
++                    for (i,id) in ids.iter().enumerate() {
++                        block(*id).unwrap().paint(0, 5.+(i%10) as f32 * 36.*scale, 32.+(i/10) as f32 * 36.*scale, scale, scale != 1., 1., None, window, cx);
++                    }
++                };
++                canvas(|_, _, _| {}, paint).size_full()
++            }
++        }
++        for r in 0..6 {
++            for control in [r%2==0,r%2==1] {
++                super::super::stage::reset();
++                reset();
++                CONTROL.set(control);
++                let system = gpui_platform::current_text_system();
++                install_platform(system.clone());
++                let mut cx = TestAppContext::builder().with_text_system(system).with_renderer_factory(gpui_platform::current_headless_renderer).build();
++                let window = cx.open_headless_window(size(px(370.), px(370.)), |window, cx| {
++                    install(window.text_system().clone());
++                    let ids = (0x1f600..=0x1f64f).chain(0x1f430..=0x1f443).map(|c| {
++                        let label = std::ffi::CString::new(char::from_u32(c).unwrap().to_string()).unwrap();
++                        loom_text_begin();
++                        loom_text_span(label.as_c_str().into(), c".SystemUIFont".into(), 28., 400., 0, 0x000000ff, 0., 0.);
++                        loom_text_line(0,u32::MAX,false,0,0);
++                        loom_text_end()
++                    }).collect();
++                    cx.new(|_| Panel { ids: Rc::new(ids), scale: 0. })
++                }).unwrap();
++                cx.platform().window(window.into()).unwrap().simulate_scale_factor_change(1.5);
++                let mut frames = vec![];
++                for scale in [0., 7./42.,37./42.,1.,0.,7./42.,37./42.,1.] {
++                    let t=std::time::Instant::now();
++                    window.update(&mut cx, |label, window, cx| {
++                        label.scale = scale;
++                        window.refresh();
++                        cx.notify();
++                    }).unwrap();
++                    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
++                    frames.push(t.elapsed().as_micros());
++                }
++                eprintln!("probe {r} {control} {frames:?}");
++            }
++        }
++        CONTROL.set(false);
++        super::super::stage::reset();
++        reset();
++    }
++
+     use super::*;
+     use gpui::{AppContext, Bounds, Context, IntoElement, Render, Styled, TestAppContext, canvas, size};
